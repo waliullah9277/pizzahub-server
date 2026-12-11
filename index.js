@@ -169,25 +169,144 @@ try {
   // JSON Middleware
   app.use(express.json());
 
+  // Authentication Middleware
+  const verifyUser = async (req, res, next) => {
+    try {
+      const session = await auth.api.getSession({
+        headers: req.headers,
+      });
+
+      if (!session) {
+        return res.status(401).send({
+          success: false,
+          message: "Please login first.",
+        });
+      }
+
+      if (session.user.isBlocked) {
+        return res.status(403).send({
+          success: false,
+          message: "Your account has been blocked.",
+        });
+      }
+
+      req.user = session.user;
+
+      next();
+    } catch (error) {
+      console.error("Authentication Error:", error);
+
+      return res.status(401).send({
+        success: false,
+        message: "Authentication failed.",
+      });
+    }
+  };
+
+  // Vendor Authorization Middleware
+  const verifyVendor = (req, res, next) => {
+    if (req.user.role !== "vendor") {
+      return res.status(403).send({
+        success: false,
+        message: "Only vendors can perform this action.",
+      });
+    }
+
+    next();
+  };
+
   // Test Route
   app.get("/", (req, res) => {
     res.send("PizzaHub Server is Running!");
   });
 
-  // Create Menu Item
-  app.post("/menu", async (req, res) => {
+  app.post("/menu", verifyUser, verifyVendor, async (req, res) => {
     try {
-      const menuItem = {
-        ...req.body,
+      const { itemName, category, description, price, location, images } =
+        req.body;
+
+      // Validate required fields
+      if (
+        !itemName?.trim() ||
+        !category?.trim() ||
+        !description?.trim() ||
+        !location?.trim() ||
+        !price ||
+        !Array.isArray(images) ||
+        images.length === 0
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide all required information.",
+        });
+      }
+
+      // Validate price
+      const numericPrice = Number(price);
+
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid price.",
+        });
+      }
+
+      // Validate image URLs
+      const validImages = images.every((image) => {
+        try {
+          const url = new URL(image);
+          return url.protocol === "https:";
+        } catch {
+          return false;
+        }
+      });
+
+      if (!validImages) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide valid image URLs.",
+        });
+      }
+
+      // Check Free Plan limit
+      const subscriptionPlan = req.user.subscriptionPlan || "free";
+
+      if (subscriptionPlan !== "premium") {
+        const activeItems = await menuCollection.countDocuments({
+          vendorId: req.user.id,
+          availability: "active",
+        });
+
+        if (activeItems >= 3) {
+          return res.status(403).send({
+            success: false,
+            message:
+              "Free plan allows only 3 active menu items. Upgrade to Premium.",
+          });
+        }
+      }
+
+      // Create menu item
+      const newMenuItem = {
+        vendorId: req.user.id,
+        vendorName: req.user.businessName,
+        itemName: itemName.trim(),
+        category: category.trim(),
+        description: description.trim(),
+        price: numericPrice,
+        location: location.trim(),
+        images,
         status: "pending",
+        availability: "active",
         createdAt: new Date(),
+        updatedAt: new Date(),
       };
 
-      const result = await menuCollection.insertOne(menuItem);
+      const result = await menuCollection.insertOne(newMenuItem);
 
       res.status(201).send({
         success: true,
-        message: "Pizza added successfully!",
+        message: "Pizza added successfully! Waiting for admin approval.",
         insertedId: result.insertedId,
       });
     } catch (error) {
@@ -195,7 +314,7 @@ try {
 
       res.status(500).send({
         success: false,
-        message: "Failed to add pizza",
+        message: "Failed to add pizza.",
       });
     }
   });
@@ -250,6 +369,29 @@ try {
       res.status(500).send({
         success: false,
         message: "Failed to upload image",
+      });
+    }
+  });
+
+  // Get Vendor's Own Menu Items
+  app.get("/menu/my-items", verifyUser, verifyVendor, async (req, res) => {
+    try {
+      const menuItems = await menuCollection
+        .find({ vendorId: req.user.id })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).send({
+        success: true,
+        total: menuItems.length,
+        menuItems,
+      });
+    } catch (error) {
+      console.error("Get Vendor Menu Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch your menu items.",
       });
     }
   });
