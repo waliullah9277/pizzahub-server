@@ -5,6 +5,12 @@ import dotenv from "dotenv";
 import { MongoClient } from "mongodb";
 import multer from "multer";
 
+import { betterAuth } from "better-auth";
+import { mongodbAdapter } from "@better-auth/mongo-adapter";
+import { toNodeHandler } from "better-auth/node";
+import { jwt } from "better-auth/plugins";
+import { APIError } from "better-auth/api";
+
 dns.setServers(["8.8.8.8", "8.8.4.4"]);
 
 dotenv.config();
@@ -13,7 +19,7 @@ dotenv.config();
 const app = express();
 const port = process.env.PORT || 5000;
 
-// Middleware
+// CORS Middleware
 app.use(
   cors({
     origin: "http://localhost:3000",
@@ -21,8 +27,7 @@ app.use(
   }),
 );
 
-app.use(express.json());
-
+// Multer
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -45,6 +50,124 @@ try {
   const menuCollection = db.collection("menuItems");
   const ordersCollection = db.collection("orders");
   const transactionsCollection = db.collection("transactions");
+
+  // Better Auth Configuration
+  const auth = betterAuth({
+    baseURL: process.env.BETTER_AUTH_URL,
+    secret: process.env.BETTER_AUTH_SECRET,
+
+    database: mongodbAdapter(db, {
+      client,
+    }),
+
+    trustedOrigins: ["http://localhost:3000"],
+
+    emailAndPassword: {
+      enabled: true,
+      minPasswordLength: 6,
+      maxPasswordLength: 128,
+    },
+
+    // User Information
+    user: {
+      modelName: "users",
+
+      additionalFields: {
+        role: {
+          type: "string",
+          required: false,
+          defaultValue: "customer",
+          input: true,
+        },
+
+        businessName: {
+          type: "string",
+          required: false,
+        },
+
+        isBlocked: {
+          type: "boolean",
+          required: false,
+          defaultValue: false,
+          input: false,
+        },
+
+        subscriptionPlan: {
+          type: "string",
+          required: false,
+          input: false,
+        },
+
+        subscriptionExpiresAt: {
+          type: "date",
+          required: false,
+          input: false,
+        },
+      },
+    },
+
+    // Validate User Information
+    databaseHooks: {
+      user: {
+        create: {
+          before: async (user) => {
+            const role = user.role || "customer";
+
+            if (!["customer", "vendor"].includes(role)) {
+              throw new APIError("BAD_REQUEST", {
+                message: "Invalid user role.",
+              });
+            }
+
+            if (role === "vendor" && !user.businessName?.trim()) {
+              throw new APIError("BAD_REQUEST", {
+                message: "Business name is required for vendors.",
+              });
+            }
+
+            const data = {
+              ...user,
+              role,
+            };
+
+            if (role === "vendor") {
+              data.businessName = user.businessName.trim();
+              data.subscriptionPlan = "free";
+            } else {
+              delete data.businessName;
+              delete data.subscriptionPlan;
+              delete data.subscriptionExpiresAt;
+            }
+
+            return { data };
+          },
+        },
+
+        update: {
+          before: async (user) => {
+            // Users cannot change their own role
+            if (user.role !== undefined) {
+              return false;
+            }
+
+            return {
+              data: user,
+            };
+          },
+        },
+      },
+    },
+
+    // JWT Plugin
+    plugins: [jwt()],
+  });
+
+  // Better Auth Route (Express 5)
+  // Must be before express.json()
+  app.all("/api/auth/*splat", toNodeHandler(auth));
+
+  // JSON Middleware
+  app.use(express.json());
 
   // Test Route
   app.get("/", (req, res) => {
