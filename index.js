@@ -967,6 +967,68 @@ try {
     }
   });
 
+  app.patch(
+    "/vendor/orders/:id/status",
+    verifyUser,
+    verifyVendor,
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { status } = req.body;
+
+        // Validate Order ID
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid order ID.",
+          });
+        }
+
+        // Only accept or reject is allowed
+        if (!["accepted", "rejected"].includes(status)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid order status.",
+          });
+        }
+
+        // Update only the vendor's pending order
+        const result = await ordersCollection.updateOne(
+          {
+            _id: new ObjectId(id),
+            vendorId: req.user.id,
+            status: "pending",
+          },
+          {
+            $set: {
+              status,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        if (result.matchedCount === 0) {
+          return res.status(404).send({
+            success: false,
+            message: "Order not found or already processed.",
+          });
+        }
+
+        res.status(200).send({
+          success: true,
+          message: `Order ${status} successfully.`,
+        });
+      } catch (error) {
+        console.error("Update Order Status Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to update order status.",
+        });
+      }
+    },
+  );
+
   // Start Server
   app.listen(port, () => {
     console.log(`PizzaHub Server running on port ${port}`);
