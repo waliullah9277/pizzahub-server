@@ -2,7 +2,7 @@ import dns from "node:dns";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
 
 import { betterAuth } from "better-auth";
@@ -215,6 +215,18 @@ try {
     next();
   };
 
+  // Verify Admin Role
+  const verifyAdmin = (req, res, next) => {
+    if (req.user.role !== "admin") {
+      return res.status(403).send({
+        success: false,
+        message: "Only admins can perform this action.",
+      });
+    }
+
+    next();
+  };
+
   // Test Route
   app.get("/", (req, res) => {
     res.send("PizzaHub Server is Running!");
@@ -392,6 +404,117 @@ try {
       res.status(500).send({
         success: false,
         message: "Failed to fetch your menu items.",
+      });
+    }
+  });
+
+  // Get All Menu Items for Admin
+  app.get("/admin/menu", verifyUser, verifyAdmin, async (req, res) => {
+    try {
+      const menuItems = await menuCollection
+        .find({})
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).send({
+        success: true,
+        total: menuItems.length,
+        menuItems,
+      });
+    } catch (error) {
+      console.error("Admin Get Menu Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch menu items.",
+      });
+    }
+  });
+
+  // Approve or Reject Menu Item
+  app.patch(
+    "/admin/menu/:id/status",
+    verifyUser,
+    verifyAdmin,
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { status } = req.body;
+
+        // Validate MongoDB ObjectId
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid menu item ID.",
+          });
+        }
+
+        // Validate status
+        if (!["approved", "rejected"].includes(status)) {
+          return res.status(400).send({
+            success: false,
+            message: "Status must be approved or rejected.",
+          });
+        }
+
+        // Update menu item status
+        const result = await menuCollection.updateOne(
+          {
+            _id: new ObjectId(id),
+            status: "pending",
+          },
+          {
+            $set: {
+              status: status,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        if (result.matchedCount === 0) {
+          return res.status(404).send({
+            success: false,
+            message: "Pending menu item not found.",
+          });
+        }
+
+        res.status(200).send({
+          success: true,
+          message: `Menu item ${status} successfully.`,
+        });
+      } catch (error) {
+        console.error("Update Menu Status Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to update menu item status.",
+        });
+      }
+    },
+  );
+
+  // Get All Approved and Active Menu Items
+  app.get("/menu", async (req, res) => {
+    try {
+      const menuItems = await menuCollection
+        .find({
+          status: "approved",
+          availability: "active",
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).send({
+        success: true,
+        total: menuItems.length,
+        menuItems,
+      });
+    } catch (error) {
+      console.error("Get All Menu Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch menu items.",
       });
     }
   });
