@@ -342,6 +342,203 @@ try {
     }
   });
 
+  app.patch("/menu/:id", verifyUser, verifyVendor, async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      const { itemName, category, description, price, location, images } =
+        req.body;
+
+      // Validate menu item ID
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      // Validate required fields
+      if (
+        !itemName?.trim() ||
+        !category?.trim() ||
+        !description?.trim() ||
+        !location?.trim() ||
+        price === undefined ||
+        !Array.isArray(images) ||
+        images.length === 0
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide all required information.",
+        });
+      }
+
+      // Validate price
+      const numericPrice = Number(price);
+
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid price.",
+        });
+      }
+
+      // Validate image URLs
+      const validImages = images.every((image) => {
+        try {
+          const url = new URL(image);
+          return url.protocol === "https:";
+        } catch {
+          return false;
+        }
+      });
+
+      if (!validImages) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide valid image URLs.",
+        });
+      }
+
+      // Update only vendor's own menu item
+      const result = await menuCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          vendorId: req.user.id,
+        },
+        {
+          $set: {
+            itemName: itemName.trim(),
+            category: category.trim(),
+            description: description.trim(),
+            price: numericPrice,
+            location: location.trim(),
+            images,
+            status: "pending",
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found or you don't have permission.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: "Menu item updated successfully. Waiting for admin approval.",
+      });
+    } catch (error) {
+      console.error("Update Menu Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to update menu item.",
+      });
+    }
+  });
+
+  app.delete("/menu/:id", verifyUser, verifyVendor, async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const result = await menuCollection.deleteOne({
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message:
+            "Menu item not found or you do not have permission to delete it.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: "Menu item deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Delete Menu Item Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to delete menu item.",
+      });
+    }
+  });
+
+  // Update Menu Item Availability
+  app.patch(
+    "/menu/:id/availability",
+    verifyUser,
+    verifyVendor,
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { availability } = req.body;
+
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid menu item ID.",
+          });
+        }
+
+        if (!["active", "inactive"].includes(availability)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid availability status.",
+          });
+        }
+
+        const result = await menuCollection.updateOne(
+          {
+            _id: new ObjectId(id),
+            vendorId: req.user.id,
+            status: "approved",
+          },
+          {
+            $set: {
+              availability,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        if (result.matchedCount === 0) {
+          return res.status(404).send({
+            success: false,
+            message: "Approved menu item not found.",
+          });
+        }
+
+        res.status(200).send({
+          success: true,
+          message: `Menu item is now ${availability}.`,
+        });
+      } catch (error) {
+        console.error("Update Availability Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to update availability.",
+        });
+      }
+    },
+  );
+
   // Upload Image to ImgBB
   app.post("/menu/upload-image", upload.single("image"), async (req, res) => {
     try {
