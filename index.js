@@ -1029,6 +1029,116 @@ try {
     },
   );
 
+  app.get(
+    "/vendor/dashboard/stats",
+    verifyUser,
+    verifyVendor,
+    async (req, res) => {
+      try {
+        const vendorId = req.user.id;
+
+        // Get vendor's menu statistics
+        const totalMenuItems = await menuCollection.countDocuments({
+          vendorId,
+        });
+
+        const activeMenuItems = await menuCollection.countDocuments({
+          vendorId,
+          status: "approved",
+        });
+
+        // Get vendor's order statistics
+        const totalOrders = await ordersCollection.countDocuments({
+          vendorId,
+        });
+
+        const pendingOrders = await ordersCollection.countDocuments({
+          vendorId,
+          status: "pending",
+        });
+
+        const acceptedOrders = await ordersCollection.countDocuments({
+          vendorId,
+          status: "accepted",
+        });
+
+        const rejectedOrders = await ordersCollection.countDocuments({
+          vendorId,
+          status: "rejected",
+        });
+
+        // Get vendor subscription information
+        const vendor = ObjectId.isValid(vendorId)
+          ? await usersCollection.findOne({
+              _id: new ObjectId(vendorId),
+            })
+          : null;
+
+        // Get latest 5 customer orders
+        const recentOrders = await ordersCollection
+          .find({ vendorId })
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .toArray();
+
+        // Attach pizza and customer information
+        const ordersWithDetails = await Promise.all(
+          recentOrders.map(async (order) => {
+            const menuItem = await menuCollection.findOne({
+              _id: order.itemId,
+            });
+
+            const customer = ObjectId.isValid(order.customerId)
+              ? await usersCollection.findOne({
+                  _id: new ObjectId(order.customerId),
+                })
+              : null;
+
+            return {
+              ...order,
+              menuItem: menuItem
+                ? {
+                    itemName: menuItem.itemName,
+                    images: menuItem.images,
+                    price: menuItem.price,
+                    category: menuItem.category,
+                  }
+                : null,
+              customer: customer
+                ? {
+                    name: customer.name,
+                    email: customer.email,
+                    image: customer.image,
+                  }
+                : null,
+            };
+          }),
+        );
+
+        res.status(200).send({
+          success: true,
+          stats: {
+            totalMenuItems,
+            activeMenuItems,
+            totalOrders,
+            pendingOrders,
+            acceptedOrders,
+            rejectedOrders,
+            subscriptionPlan: vendor?.subscriptionPlan || "free",
+          },
+          recentOrders: ordersWithDetails,
+        });
+      } catch (error) {
+        console.error("Get Vendor Dashboard Stats Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to retrieve vendor dashboard statistics.",
+        });
+      }
+    },
+  );
+
   // Start Server
   app.listen(port, () => {
     console.log(`PizzaHub Server running on port ${port}`);
