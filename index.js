@@ -915,6 +915,58 @@ try {
     },
   );
 
+  app.get("/vendor/orders", verifyUser, verifyVendor, async (req, res) => {
+    try {
+      const orders = await ordersCollection
+        .find({ vendorId: req.user.id })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      const ordersWithDetails = await Promise.all(
+        orders.map(async (order) => {
+          const menuItem = await menuCollection.findOne({
+            _id: order.itemId,
+          });
+
+          const customer = await usersCollection.findOne({
+            _id: new ObjectId(order.customerId),
+          });
+
+          return {
+            ...order,
+            menuItem: menuItem
+              ? {
+                  itemName: menuItem.itemName,
+                  images: menuItem.images,
+                  price: menuItem.price,
+                  category: menuItem.category,
+                }
+              : null,
+            customer: customer
+              ? {
+                  name: customer.name,
+                  email: customer.email,
+                  image: customer.image,
+                }
+              : null,
+          };
+        }),
+      );
+
+      res.status(200).send({
+        success: true,
+        orders: ordersWithDetails,
+      });
+    } catch (error) {
+      console.error("Get Vendor Orders Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to retrieve vendor orders.",
+      });
+    }
+  });
+
   // Start Server
   app.listen(port, () => {
     console.log(`PizzaHub Server running on port ${port}`);
