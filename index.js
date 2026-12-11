@@ -530,7 +530,6 @@ try {
     }
   });
 
-
   app.get("/menu/:id", verifyUser, async (req, res) => {
     try {
       const { id } = req.params;
@@ -705,170 +704,216 @@ try {
     }
   });
 
+  app.post("/orders", verifyUser, verifyCustomer, async (req, res) => {
+    try {
+      const { itemId, deliveryDate, deliveryAddress, message } = req.body;
 
-
-app.post("/orders", verifyUser, verifyCustomer, async (req, res) => {
-  try {
-    const { itemId, deliveryDate, deliveryAddress, message } = req.body;
-
-    // Required field validation
-    if (!itemId || !deliveryDate || !deliveryAddress?.trim()) {
-      return res.status(400).send({
-        success: false,
-        message: "Please provide all required information.",
-      });
-    }
-
-    // Validate MongoDB ObjectId
-    if (!ObjectId.isValid(itemId)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid pizza ID.",
-      });
-    }
-
-    // Validate delivery date format
-    if (
-      !/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate) ||
-      new Date(`${deliveryDate}T00:00:00.000Z`).toISOString().slice(0, 10) !==
-        deliveryDate
-    ) {
-      return res.status(400).send({
-        success: false,
-        message: "Please provide a valid delivery date.",
-      });
-    }
-
-    // Validate delivery address
-    if (deliveryAddress.trim().length < 10) {
-      return res.status(400).send({
-        success: false,
-        message: "Delivery address must be at least 10 characters.",
-      });
-    }
-
-    // Validate optional message
-    if (message && message.trim().length > 500) {
-      return res.status(400).send({
-        success: false,
-        message: "Message cannot exceed 500 characters.",
-      });
-    }
-
-    // Find requested pizza
-    const menuItem = await menuCollection.findOne({
-      _id: new ObjectId(itemId),
-      status: "approved",
-      availability: "active",
-    });
-
-    if (!menuItem) {
-      return res.status(404).send({
-        success: false,
-        message: "Pizza is not available for ordering.",
-      });
-    }
-
-    // Prevent vendor from ordering own pizza
-    if (menuItem.vendorId === req.user.id) {
-      return res.status(403).send({
-        success: false,
-        message: "You cannot order your own pizza.",
-      });
-    }
-
-    // Prevent duplicate active orders
-    const existingOrder = await ordersCollection.findOne({
-      itemId: new ObjectId(itemId),
-      customerId: req.user.id,
-      deliveryDate,
-      status: { $in: ["pending", "accepted"] },
-    });
-
-    if (existingOrder) {
-      return res.status(409).send({
-        success: false,
-        message:
-          "You already have an active order for this pizza on this date.",
-      });
-    }
-
-    // Create new order
-    const newOrder = {
-      itemId: new ObjectId(itemId),
-      vendorId: menuItem.vendorId,
-      customerId: req.user.id,
-      deliveryDate,
-      deliveryAddress: deliveryAddress.trim(),
-      message: message?.trim() || "",
-      status: "pending",
-      createdAt: new Date(),
-    };
-
-    const result = await ordersCollection.insertOne(newOrder);
-
-    res.status(201).send({
-      success: true,
-      message: "Your order has been placed successfully!",
-      insertedId: result.insertedId,
-    });
-  } catch (error) {
-    console.error("Create Order Error:", error);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to place your order.",
-    });
-  }
-});
-
-
-app.get("/orders/my-orders", verifyUser, verifyCustomer, async (req, res) => {
-  try {
-    // Find orders placed by the logged-in customer
-    const orders = await ordersCollection
-      .find({ customerId: req.user.id })
-      .sort({ createdAt: -1 })
-      .toArray();
-
-    // Attach pizza information to each order
-    const ordersWithDetails = await Promise.all(
-      orders.map(async (order) => {
-        const menuItem = await menuCollection.findOne({
-          _id: order.itemId,
+      // Required field validation
+      if (!itemId || !deliveryDate || !deliveryAddress?.trim()) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide all required information.",
         });
+      }
 
-        return {
-          ...order,
-          menuItem: menuItem
-            ? {
-                itemName: menuItem.itemName,
-                images: menuItem.images,
-                price: menuItem.price,
-                category: menuItem.category,
-                location: menuItem.location,
-                vendorName: menuItem.vendorName,
-              }
-            : null,
-        };
-      }),
-    );
+      // Validate MongoDB ObjectId
+      if (!ObjectId.isValid(itemId)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid pizza ID.",
+        });
+      }
 
-    res.status(200).send({
-      success: true,
-      orders: ordersWithDetails,
-    });
-  } catch (error) {
-    console.error("Get Customer Orders Error:", error);
+      // Validate delivery date format
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate) ||
+        new Date(`${deliveryDate}T00:00:00.000Z`).toISOString().slice(0, 10) !==
+          deliveryDate
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid delivery date.",
+        });
+      }
 
-    res.status(500).send({
-      success: false,
-      message: "Failed to retrieve your orders.",
-    });
-  }
-});
+      // Validate delivery address
+      if (deliveryAddress.trim().length < 10) {
+        return res.status(400).send({
+          success: false,
+          message: "Delivery address must be at least 10 characters.",
+        });
+      }
 
+      // Validate optional message
+      if (message && message.trim().length > 500) {
+        return res.status(400).send({
+          success: false,
+          message: "Message cannot exceed 500 characters.",
+        });
+      }
 
+      // Find requested pizza
+      const menuItem = await menuCollection.findOne({
+        _id: new ObjectId(itemId),
+        status: "approved",
+        availability: "active",
+      });
+
+      if (!menuItem) {
+        return res.status(404).send({
+          success: false,
+          message: "Pizza is not available for ordering.",
+        });
+      }
+
+      // Prevent vendor from ordering own pizza
+      if (menuItem.vendorId === req.user.id) {
+        return res.status(403).send({
+          success: false,
+          message: "You cannot order your own pizza.",
+        });
+      }
+
+      // Prevent duplicate active orders
+      const existingOrder = await ordersCollection.findOne({
+        itemId: new ObjectId(itemId),
+        customerId: req.user.id,
+        deliveryDate,
+        status: { $in: ["pending", "accepted"] },
+      });
+
+      if (existingOrder) {
+        return res.status(409).send({
+          success: false,
+          message:
+            "You already have an active order for this pizza on this date.",
+        });
+      }
+
+      // Create new order
+      const newOrder = {
+        itemId: new ObjectId(itemId),
+        vendorId: menuItem.vendorId,
+        customerId: req.user.id,
+        deliveryDate,
+        deliveryAddress: deliveryAddress.trim(),
+        message: message?.trim() || "",
+        status: "pending",
+        createdAt: new Date(),
+      };
+
+      const result = await ordersCollection.insertOne(newOrder);
+
+      res.status(201).send({
+        success: true,
+        message: "Your order has been placed successfully!",
+        insertedId: result.insertedId,
+      });
+    } catch (error) {
+      console.error("Create Order Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to place your order.",
+      });
+    }
+  });
+
+  app.get("/orders/my-orders", verifyUser, verifyCustomer, async (req, res) => {
+    try {
+      // Find orders placed by the logged-in customer
+      const orders = await ordersCollection
+        .find({ customerId: req.user.id })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      // Attach pizza information to each order
+      const ordersWithDetails = await Promise.all(
+        orders.map(async (order) => {
+          const menuItem = await menuCollection.findOne({
+            _id: order.itemId,
+          });
+
+          return {
+            ...order,
+            menuItem: menuItem
+              ? {
+                  itemName: menuItem.itemName,
+                  images: menuItem.images,
+                  price: menuItem.price,
+                  category: menuItem.category,
+                  location: menuItem.location,
+                  vendorName: menuItem.vendorName,
+                }
+              : null,
+          };
+        }),
+      );
+
+      res.status(200).send({
+        success: true,
+        orders: ordersWithDetails,
+      });
+    } catch (error) {
+      console.error("Get Customer Orders Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to retrieve your orders.",
+      });
+    }
+  });
+
+  app.patch(
+    "/orders/:id/cancel",
+    verifyUser,
+    verifyCustomer,
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid order ID.",
+          });
+        }
+
+        const result = await ordersCollection.updateOne(
+          {
+            _id: new ObjectId(id),
+            customerId: req.user.id,
+            status: "pending",
+          },
+          {
+            $set: {
+              status: "cancelled",
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        if (result.matchedCount === 0) {
+          return res.status(404).send({
+            success: false,
+            message: "Order not found or cannot be cancelled.",
+          });
+        }
+
+        res.send({
+          success: true,
+          message: "Your order has been cancelled successfully.",
+        });
+      } catch (error) {
+        console.error("Cancel Order Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to cancel your order.",
+        });
+      }
+    },
+  );
 
   // Start Server
   app.listen(port, () => {
