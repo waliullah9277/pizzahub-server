@@ -227,6 +227,17 @@ try {
     next();
   };
 
+  const verifyCustomer = (req, res, next) => {
+    if (req.user.role !== "customer") {
+      return res.status(403).send({
+        success: false,
+        message: "Only customers can perform this action.",
+      });
+    }
+
+    next();
+  };
+
   // Test Route
   app.get("/", (req, res) => {
     res.send("PizzaHub Server is Running!");
@@ -515,6 +526,181 @@ try {
       res.status(500).send({
         success: false,
         message: "Failed to fetch menu items.",
+      });
+    }
+  });
+
+
+  app.get("/menu/:id", verifyUser, async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const menuItem = await menuCollection.findOne({
+        _id: new ObjectId(id),
+        status: "approved",
+        availability: "active",
+      });
+
+      if (!menuItem) {
+        return res.status(404).send({
+          success: false,
+          message: "Pizza not found.",
+        });
+      }
+
+      const ratings = menuItem.ratings || [];
+      const totalRatings = ratings.length;
+
+      const totalScore = ratings.reduce(
+        (total, item) => total + item.rating,
+        0,
+      );
+
+      const averageRating = totalRatings > 0 ? totalScore / totalRatings : 0;
+
+      const starDistribution = {
+        5: ratings.filter((item) => item.rating === 5).length,
+        4: ratings.filter((item) => item.rating === 4).length,
+        3: ratings.filter((item) => item.rating === 3).length,
+        2: ratings.filter((item) => item.rating === 2).length,
+        1: ratings.filter((item) => item.rating === 1).length,
+      };
+
+      const userRating =
+        ratings.find((item) => item.customerId === req.user.id) || null;
+
+      // Newest reviews first
+      const sortedRatings = [...ratings].sort(
+        (a, b) => new Date(b.updatedAt) - new Date(a.updatedAt),
+      );
+
+      res.status(200).send({
+        success: true,
+        menuItem,
+        ratingSummary: {
+          averageRating: Number(averageRating.toFixed(1)),
+          totalRatings,
+          userRating,
+          starDistribution,
+        },
+        reviews: sortedRatings,
+      });
+    } catch (error) {
+      console.error("Get Menu Details Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch pizza details.",
+      });
+    }
+  });
+
+  app.post("/menu/:id/rating", verifyUser, verifyCustomer, async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { rating, review } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const numericRating = Number(rating);
+      const reviewText = typeof review === "string" ? review.trim() : "";
+
+      if (
+        !Number.isInteger(numericRating) ||
+        numericRating < 1 ||
+        numericRating > 5
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Rating must be between 1 and 5.",
+        });
+      }
+
+      if (!reviewText) {
+        return res.status(400).send({
+          success: false,
+          message: "Please write your review.",
+        });
+      }
+
+      if (reviewText.length > 500) {
+        return res.status(400).send({
+          success: false,
+          message: "Review cannot exceed 500 characters.",
+        });
+      }
+
+      const menuItem = await menuCollection.findOne({
+        _id: new ObjectId(id),
+        status: "approved",
+        availability: "active",
+      });
+
+      if (!menuItem) {
+        return res.status(404).send({
+          success: false,
+          message: "Pizza not found.",
+        });
+      }
+
+      const newRating = {
+        customerId: req.user.id,
+        customerName: req.user.name,
+        rating: numericRating,
+        review: reviewText,
+        updatedAt: new Date(),
+      };
+
+      await menuCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          status: "approved",
+          availability: "active",
+        },
+        [
+          {
+            $set: {
+              ratings: {
+                $concatArrays: [
+                  {
+                    $filter: {
+                      input: { $ifNull: ["$ratings", []] },
+                      as: "existingRating",
+                      cond: {
+                        $ne: ["$$existingRating.customerId", req.user.id],
+                      },
+                    },
+                  },
+                  [newRating],
+                ],
+              },
+            },
+          },
+        ],
+      );
+
+      res.status(200).send({
+        success: true,
+        message: "Your review has been submitted successfully.",
+      });
+    } catch (error) {
+      console.error("Submit Review Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to submit your review.",
       });
     }
   });
