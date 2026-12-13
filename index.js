@@ -9,7 +9,6 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 
 import Stripe from "stripe";
 
-
 dns.setServers(["8.8.8.8", "8.8.4.4"]);
 
 dotenv.config();
@@ -20,10 +19,24 @@ const app = express();
 const port = process.env.PORT || 5000;
 
 // CORS Middleware
+// Comma separated allowed origins, e.g. "http://localhost:3000,https://pizzahub.vercel.app"
+const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/$/, ""))
+  .filter(Boolean);
+
 app.use(
   cors({
-    origin: "http://localhost:3000",
+    origin: (origin, callback) => {
+      // Allow server-to-server calls (no Origin header) and listed origins
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error("Not allowed by CORS"));
+    },
     credentials: true,
+    methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
   }),
 );
 
@@ -184,10 +197,7 @@ try {
     },
   );
 
-  // JSON Middleware (এটা আগে থেকেই আছে, webhook এর পরে থাকবে)
-  app.use(express.json());
-
-  // JSON Middleware
+  // JSON Middleware (must stay after the Stripe webhook route)
   app.use(express.json());
 
   // JWT Public Key
@@ -237,6 +247,28 @@ try {
           success: false,
           message: "Your account has been blocked.",
         });
+      }
+
+      // Premium expired? (webhook missed or cancelled) -> downgrade to Free.
+      // 1 day grace so a late renewal webhook does not downgrade by mistake.
+      const GRACE_MS = 24 * 60 * 60 * 1000;
+
+      if (
+        user.role === "vendor" &&
+        user.subscriptionPlan === "premium" &&
+        user.subscriptionExpiresAt &&
+        new Date(user.subscriptionExpiresAt).getTime() + GRACE_MS < Date.now()
+      ) {
+        await usersCollection.updateOne(
+          { _id: user._id },
+          {
+            $set: { subscriptionPlan: "free", updatedAt: new Date() },
+            $unset: { subscriptionExpiresAt: "" },
+          },
+        );
+
+        user.subscriptionPlan = "free";
+        delete user.subscriptionExpiresAt;
       }
 
       // Attach User Information
@@ -573,6 +605,26 @@ try {
           });
         }
 
+        // Free plan: re-activating an item must respect the 3 active item limit
+        if (
+          availability === "active" &&
+          req.user.subscriptionPlan !== "premium"
+        ) {
+          const activeItems = await menuCollection.countDocuments({
+            vendorId: req.user.id,
+            availability: "active",
+            _id: { $ne: new ObjectId(id) },
+          });
+
+          if (activeItems >= 3) {
+            return res.status(403).send({
+              success: false,
+              message:
+                "Free plan allows only 3 active menu items. Upgrade to Premium.",
+            });
+          }
+        }
+
         const result = await menuCollection.updateOne(
           {
             _id: new ObjectId(id),
@@ -832,29 +884,127 @@ try {
     }
   });
 
-  // Get All Approved and Active Menu Items
+  // Query: search, category, location, sort, limit, featured
+  // Example: /menu?search=pepperoni&category=Meat%20Lovers&sort=price_asc
+  // Featured: /menu?featured=true&limit=6  (Premium vendors first)
   app.get("/menu", async (req, res) => {
     try {
-      const menuItems = await menuCollection
-        .find({
-          status: "approved",
-          availability: "active",
-        })
-        .sort({ createdAt: -1 })
+      const search = String(req.query.search || "")
+        .trim()
+        .slice(0, 100);
+      const category = String(req.query.category || "").trim();
+      const location = String(req.query.location || "").trim();
+      const sort = String(req.query.sort || "newest");
+      const featured = req.query.featured === "true";
+      const limit = Math.min(parseInt(req.query.limit, 10) || 0, 100);
+
+      // Only approved and active items are public
+      const baseFilter = { status: "approved", availability: "active" };
+
+      // Vendors with an active Premium subscription (1 day grace)
+      const GRACE_MS = 24 * 60 * 60 * 1000;
+      const premiumVendors = await usersCollection
+        .find(
+          {
+            role: "vendor",
+            subscriptionPlan: "premium",
+            $or: [
+              { subscriptionExpiresAt: { $exists: false } },
+              { subscriptionExpiresAt: null },
+              {
+                subscriptionExpiresAt: { $gt: new Date(Date.now() - GRACE_MS) },
+              },
+            ],
+          },
+          { projection: { _id: 1 } },
+        )
         .toArray();
+
+      const premiumIds = premiumVendors.map((vendor) => vendor._id.toString());
+      const premiumSet = new Set(premiumIds);
+
+      const withPremiumFlag = (items) =>
+        items.map((item) => ({
+          ...item,
+          vendorIsPremium: premiumSet.has(item.vendorId),
+        }));
+
+      // Homepage featured items: Premium vendors first, then the newest others
+      if (featured) {
+        const size = limit || 6;
+
+        let items = await menuCollection
+          .find({ ...baseFilter, vendorId: { $in: premiumIds } })
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(size)
+          .toArray();
+
+        if (items.length < size) {
+          const others = await menuCollection
+            .find({ ...baseFilter, vendorId: { $nin: premiumIds } })
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(size - items.length)
+            .toArray();
+
+          items = [...items, ...others];
+        }
+
+        return res.status(200).send({
+          success: true,
+          total: items.length,
+          locations: [],
+          menuItems: withPremiumFlag(items),
+        });
+      }
+
+      // Normal menu: search, filter, sort
+      const filter = { ...baseFilter };
+
+      if (category && category !== "All") filter.category = category;
+      if (location && location !== "All") filter.location = location;
+
+      if (search) {
+        // Escape regex characters so user input cannot break the query
+        const pattern = new RegExp(
+          search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+          "i",
+        );
+        filter.$or = [
+          { itemName: pattern },
+          { description: pattern },
+          { vendorName: pattern },
+        ];
+      }
+
+      const sortOptions = {
+        newest: { createdAt: -1, _id: -1 },
+        oldest: { createdAt: 1, _id: 1 },
+        price_asc: { price: 1, _id: 1 },
+        price_desc: { price: -1, _id: 1 },
+      };
+
+      let query = menuCollection
+        .find(filter)
+        .sort(sortOptions[sort] || sortOptions.newest);
+
+      if (limit > 0) query = query.limit(limit);
+
+      const [menuItems, locations] = await Promise.all([
+        query.toArray(),
+        menuCollection.distinct("location", baseFilter),
+      ]);
 
       res.status(200).send({
         success: true,
         total: menuItems.length,
-        menuItems,
+        locations: locations.filter(Boolean).sort(),
+        menuItems: withPremiumFlag(menuItems),
       });
     } catch (error) {
       console.error("Get All Menu Error:", error);
-
-      res.status(500).send({
-        success: false,
-        message: "Failed to fetch menu items.",
-      });
+      res
+        .status(500)
+        .send({ success: false, message: "Failed to fetch menu items." });
     }
   });
 
@@ -1041,6 +1191,16 @@ try {
         return res.status(400).send({
           success: false,
           message: "Please provide all required information.",
+        });
+      }
+
+      // অতীতের তারিখ আটকানো
+      const todayString = new Date().toISOString().slice(0, 10);
+
+      if (deliveryDate < todayString) {
+        return res.status(400).send({
+          success: false,
+          message: "Delivery date cannot be in the past.",
         });
       }
 
