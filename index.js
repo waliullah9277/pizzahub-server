@@ -7,10 +7,14 @@ import multer from "multer";
 
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
+import Stripe from "stripe";
+
+
 dns.setServers(["8.8.8.8", "8.8.4.4"]);
 
 dotenv.config();
 
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 // Initialize Express
 const app = express();
 const port = process.env.PORT || 5000;
@@ -46,6 +50,142 @@ try {
   const menuCollection = db.collection("menuItems");
   const ordersCollection = db.collection("orders");
   const transactionsCollection = db.collection("transactions");
+
+  // Duplicate transaction আটকাতে unique index
+  await transactionsCollection.createIndex(
+    { stripeSessionId: 1 },
+    { unique: true },
+  );
+
+  // Stripe subscription থেকে period end বের করা
+  const getPeriodEnd = (subscription) => {
+    const seconds =
+      subscription.items?.data?.[0]?.current_period_end ??
+      subscription.current_period_end;
+
+    return seconds ? new Date(seconds * 1000) : null;
+  };
+
+  // Webhook ও Verify API, দুটোই এই function ব্যবহার করবে
+  const activatePremium = async (session) => {
+    if (session.status !== "complete" || session.payment_status !== "paid") {
+      return { ok: false };
+    }
+
+    const vendorId = session.metadata?.userId;
+
+    if (!ObjectId.isValid(vendorId)) {
+      return { ok: false };
+    }
+
+    let expiresAt = null;
+
+    if (session.subscription) {
+      const subscription = await stripe.subscriptions.retrieve(
+        session.subscription,
+      );
+      expiresAt = getPeriodEnd(subscription);
+    }
+
+    // 1. User কে Premium করা (বারবার চালালেও সমস্যা নেই)
+    const updateResult = await usersCollection.updateOne(
+      { _id: new ObjectId(vendorId), role: "vendor" },
+      {
+        $set: {
+          subscriptionPlan: "premium",
+          subscriptionExpiresAt: expiresAt,
+        },
+      },
+    );
+
+    if (updateResult.matchedCount === 0) {
+      return { ok: false };
+    }
+
+    // 2. Transaction save করা
+    try {
+      await transactionsCollection.insertOne({
+        vendorId,
+        plan: "premium",
+        amount: (session.amount_total ?? 0) / 100,
+        currency: session.currency,
+        stripeSessionId: session.id,
+        stripeSubscriptionId: session.subscription || null,
+        status: "paid",
+        createdAt: new Date(),
+      });
+    } catch (error) {
+      if (error.code === 11000) {
+        return { ok: true, already: true };
+      }
+      throw error;
+    }
+
+    return { ok: true };
+  };
+
+  // Stripe Webhook (raw body লাগে)
+  app.post(
+    "/webhooks/stripe",
+    express.raw({ type: "application/json" }),
+    async (req, res) => {
+      let event;
+
+      try {
+        event = stripe.webhooks.constructEvent(
+          req.body,
+          req.headers["stripe-signature"],
+          process.env.STRIPE_WEBHOOK_SECRET,
+        );
+      } catch (error) {
+        console.error("Webhook Signature Error:", error.message);
+        return res.status(400).send("Webhook Error");
+      }
+
+      try {
+        // Payment সফল হলে Premium চালু
+        if (event.type === "checkout.session.completed") {
+          await activatePremium(event.data.object);
+        }
+
+        // Renewal বা পরিবর্তনে expiry আপডেট
+        if (event.type === "customer.subscription.updated") {
+          const subscription = event.data.object;
+          const userId = subscription.metadata?.userId;
+
+          if (ObjectId.isValid(userId)) {
+            await usersCollection.updateOne(
+              { _id: new ObjectId(userId) },
+              { $set: { subscriptionExpiresAt: getPeriodEnd(subscription) } },
+            );
+          }
+        }
+
+        // Cancel বা expire হলে Free এ ফেরত
+        if (event.type === "customer.subscription.deleted") {
+          const userId = event.data.object.metadata?.userId;
+
+          if (ObjectId.isValid(userId)) {
+            await usersCollection.updateOne(
+              { _id: new ObjectId(userId) },
+              {
+                $set: { subscriptionPlan: "free" },
+                $unset: { subscriptionExpiresAt: "" },
+              },
+            );
+          }
+        }
+
+        res.send({ received: true });
+      } catch (error) {
+        console.error("Webhook Handler Error:", error);
+        res.status(500).send("Webhook handler failed");
+      }
+    },
+  );
+
+  // JSON Middleware (এটা আগে থেকেই আছে, webhook এর পরে থাকবে)
+  app.use(express.json());
 
   // JSON Middleware
   app.use(express.json());
@@ -470,63 +610,75 @@ try {
   );
 
   // Upload Image to ImgBB
+  // Shared ImgBB Upload Handler
+  const handleImageUpload = async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).send({
+          success: false,
+          message: "Please select an image",
+        });
+      }
+
+      if (!req.file.mimetype.startsWith("image/")) {
+        return res.status(400).send({
+          success: false,
+          message: "Only image files are allowed",
+        });
+      }
+
+      const formData = new FormData();
+
+      const imageBlob = new Blob([req.file.buffer], {
+        type: req.file.mimetype,
+      });
+
+      formData.append("image", imageBlob, req.file.originalname);
+
+      const response = await fetch(
+        `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
+        {
+          method: "POST",
+          body: formData,
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.error?.message || "ImgBB upload failed");
+      }
+
+      res.status(200).send({
+        success: true,
+        message: "Image uploaded successfully!",
+        imageUrl: result.data.display_url,
+      });
+    } catch (error) {
+      console.error("Image Upload Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to upload image",
+      });
+    }
+  };
+
+  // Menu image upload (vendors only)
   app.post(
     "/menu/upload-image",
     verifyUser,
     verifyVendor,
     upload.single("image"),
-    async (req, res) => {
-      try {
-        if (!req.file) {
-          return res.status(400).send({
-            success: false,
-            message: "Please select an image",
-          });
-        }
+    handleImageUpload,
+  );
 
-        if (!req.file.mimetype.startsWith("image/")) {
-          return res.status(400).send({
-            success: false,
-            message: "Only image files are allowed",
-          });
-        }
-
-        const formData = new FormData();
-
-        const imageBlob = new Blob([req.file.buffer], {
-          type: req.file.mimetype,
-        });
-
-        formData.append("image", imageBlob, req.file.originalname);
-
-        const response = await fetch(
-          `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
-          {
-            method: "POST",
-            body: formData,
-          },
-        );
-
-        const result = await response.json();
-
-        if (!response.ok || !result.success) {
-          throw new Error(result.error?.message || "ImgBB upload failed");
-        }
-
-        res.status(200).send({
-          success: true,
-          message: "Image uploaded successfully!",
-          imageUrl: result.data.display_url,
-        });
-      } catch (error) {
-        console.error("Image Upload Error:", error);
-
-        res.status(500).send({
-          success: false,
-          message: "Failed to upload image",
-        });
-      }
-    },
+  // Profile image upload (any logged-in user)
+  app.post(
+    "/profile/upload-image",
+    verifyUser,
+    upload.single("image"),
+    handleImageUpload,
   );
 
   // Get Vendor's Own Menu Items
@@ -574,7 +726,6 @@ try {
       });
     }
   });
-
 
   // Approve or Reject Menu Item (works for pending and published items)
   app.patch(
@@ -1566,6 +1717,99 @@ try {
         message: "Failed to fetch transactions.",
       });
     }
+  });
+
+  // Payment Verify (success পেজ থেকে call হয়)
+  app.post(
+    "/payments/checkout-verify",
+    verifyUser,
+    verifyVendor,
+    async (req, res) => {
+      try {
+        const { sessionId } = req.body;
+
+        if (!sessionId) {
+          return res.status(400).send({
+            success: false,
+            message: "Session ID is required.",
+          });
+        }
+
+        const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+        // এই session কি বর্তমান logged-in vendor এর?
+        if (session.metadata?.userId !== req.user.id) {
+          return res.status(403).send({
+            success: false,
+            message: "This payment does not belong to you.",
+          });
+        }
+
+        const result = await activatePremium(session);
+
+        if (!result.ok) {
+          return res.status(400).send({
+            success: false,
+            message: "Payment verification failed.",
+          });
+        }
+
+        // Receipt এর জন্য saved transaction আনা
+        const transaction = await transactionsCollection.findOne({
+          stripeSessionId: session.id,
+        });
+
+        // Payment এর পরে আপডেট হওয়া expiry date
+        const updatedVendor = await usersCollection.findOne(
+          { _id: new ObjectId(req.user.id) },
+          { projection: { subscriptionExpiresAt: 1 } },
+        );
+
+        res.status(200).send({
+          success: true,
+          already: result.already || false,
+          expiresAt: updatedVendor?.subscriptionExpiresAt || null,
+          transaction: transaction
+            ? {
+                transactionId: transaction.stripeSessionId,
+                subscriptionId: transaction.stripeSubscriptionId,
+                plan: transaction.plan,
+                amount: transaction.amount,
+                currency: transaction.currency,
+                status: transaction.status,
+                createdAt: transaction.createdAt,
+              }
+            : null,
+          vendor: {
+            name: req.user.name,
+            businessName: req.user.businessName,
+            email: req.user.email,
+          },
+        });
+      } catch (error) {
+        console.error("Checkout Verify Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to verify payment.",
+        });
+      }
+    },
+  );
+
+  // Upload Error Handler
+  app.use((error, req, res, next) => {
+    if (error instanceof multer.MulterError) {
+      return res.status(400).send({
+        success: false,
+        message:
+          error.code === "LIMIT_FILE_SIZE"
+            ? "Image must be smaller than 5MB."
+            : error.message,
+      });
+    }
+
+    next(error);
   });
 
   // Start Server
