@@ -1957,6 +1957,136 @@ try {
     },
   );
 
+  // Latest Stripe subscription ID of a vendor
+  const getVendorSubscriptionId = async (vendorId) => {
+    const transaction = await transactionsCollection.findOne(
+      { vendorId, stripeSubscriptionId: { $ne: null } },
+      { sort: { createdAt: -1 } },
+    );
+
+    return transaction?.stripeSubscriptionId || null;
+  };
+
+  // Get Subscription Details
+  app.get(
+    "/vendor/subscription",
+    verifyUser,
+    verifyVendor,
+    async (req, res) => {
+      try {
+        const plan = req.user.subscriptionPlan || "free";
+        let expiresAt = req.user.subscriptionExpiresAt || null;
+        let cancelAtPeriodEnd = false;
+
+        if (plan === "premium") {
+          const subscriptionId = await getVendorSubscriptionId(req.user.id);
+
+          if (subscriptionId) {
+            try {
+              const subscription =
+                await stripe.subscriptions.retrieve(subscriptionId);
+
+              cancelAtPeriodEnd =
+                subscription.cancel_at_period_end || !!subscription.cancel_at;
+
+              expiresAt = getPeriodEnd(subscription) || expiresAt;
+            } catch (stripeError) {
+              console.error("Retrieve Subscription Error:", stripeError);
+            }
+          }
+        }
+
+        res.status(200).send({
+          success: true,
+          subscription: {
+            plan,
+            expiresAt,
+            cancelAtPeriodEnd,
+          },
+        });
+      } catch (error) {
+        console.error("Get Subscription Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to load subscription.",
+        });
+      }
+    },
+  );
+
+  // Cancel (or resume) auto-renewal. Premium stays until the period ends.
+  const updateCancelAtPeriodEnd = (cancel) => async (req, res) => {
+    try {
+      if (req.user.subscriptionPlan !== "premium") {
+        return res.status(400).send({
+          success: false,
+          message: "You do not have an active Premium subscription.",
+        });
+      }
+
+      const subscriptionId = await getVendorSubscriptionId(req.user.id);
+
+      if (!subscriptionId) {
+        return res.status(404).send({
+          success: false,
+          message: "Subscription not found.",
+        });
+      }
+
+      const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+
+      // Ownership check: only the vendor who paid can change it
+      if (subscription.metadata?.userId !== req.user.id) {
+        return res.status(403).send({
+          success: false,
+          message: "This subscription does not belong to you.",
+        });
+      }
+
+      if (subscription.status === "canceled") {
+        return res.status(400).send({
+          success: false,
+          message: "This subscription has already ended.",
+        });
+      }
+
+      const updated = await stripe.subscriptions.update(subscriptionId, {
+        cancel_at_period_end: cancel,
+      });
+
+      res.status(200).send({
+        success: true,
+        message: cancel
+          ? "Auto-renewal turned off. Premium stays active until the period ends."
+          : "Auto-renewal turned back on.",
+        expiresAt: getPeriodEnd(updated),
+        cancelAtPeriodEnd: cancel,
+      });
+    } catch (error) {
+      console.error("Update Subscription Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to update subscription.",
+      });
+    }
+  };
+
+  app.post(
+    "/vendor/subscription/cancel",
+    verifyUser,
+    verifyVendor,
+    updateCancelAtPeriodEnd(true),
+  );
+
+  app.post(
+    "/vendor/subscription/resume",
+    verifyUser,
+    verifyVendor,
+    updateCancelAtPeriodEnd(false),
+  );
+
   // Upload Error Handler
   app.use((error, req, res, next) => {
     if (error instanceof multer.MulterError) {
