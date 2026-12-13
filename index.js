@@ -5,11 +5,7 @@ import dotenv from "dotenv";
 import { MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
 
-import { betterAuth } from "better-auth";
-import { mongodbAdapter } from "@better-auth/mongo-adapter";
-import { toNodeHandler } from "better-auth/node";
-import { jwt } from "better-auth/plugins";
-import { APIError } from "better-auth/api";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 dns.setServers(["8.8.8.8", "8.8.4.4"]);
 
@@ -51,157 +47,77 @@ try {
   const ordersCollection = db.collection("orders");
   const transactionsCollection = db.collection("transactions");
 
-  // Better Auth Configuration
-  const auth = betterAuth({
-    baseURL: process.env.BETTER_AUTH_URL,
-    secret: process.env.BETTER_AUTH_SECRET,
-
-    database: mongodbAdapter(db, {
-      client,
-    }),
-
-    trustedOrigins: ["http://localhost:3000"],
-
-    emailAndPassword: {
-      enabled: true,
-      minPasswordLength: 6,
-      maxPasswordLength: 128,
-    },
-
-    // User Information
-    user: {
-      modelName: "users",
-
-      additionalFields: {
-        role: {
-          type: "string",
-          required: false,
-          defaultValue: "customer",
-          input: true,
-        },
-
-        businessName: {
-          type: "string",
-          required: false,
-        },
-
-        isBlocked: {
-          type: "boolean",
-          required: false,
-          defaultValue: false,
-          input: false,
-        },
-
-        subscriptionPlan: {
-          type: "string",
-          required: false,
-          input: false,
-        },
-
-        subscriptionExpiresAt: {
-          type: "date",
-          required: false,
-          input: false,
-        },
-      },
-    },
-
-    // Validate User Information
-    databaseHooks: {
-      user: {
-        create: {
-          before: async (user) => {
-            const role = user.role || "customer";
-
-            if (!["customer", "vendor"].includes(role)) {
-              throw new APIError("BAD_REQUEST", {
-                message: "Invalid user role.",
-              });
-            }
-
-            if (role === "vendor" && !user.businessName?.trim()) {
-              throw new APIError("BAD_REQUEST", {
-                message: "Business name is required for vendors.",
-              });
-            }
-
-            const data = {
-              ...user,
-              role,
-            };
-
-            if (role === "vendor") {
-              data.businessName = user.businessName.trim();
-              data.subscriptionPlan = "free";
-            } else {
-              delete data.businessName;
-              delete data.subscriptionPlan;
-              delete data.subscriptionExpiresAt;
-            }
-
-            return { data };
-          },
-        },
-
-        update: {
-          before: async (user) => {
-            // Users cannot change their own role
-            if (user.role !== undefined) {
-              return false;
-            }
-
-            return {
-              data: user,
-            };
-          },
-        },
-      },
-    },
-
-    // JWT Plugin
-    plugins: [jwt()],
-  });
-
-  // Better Auth Route (Express 5)
-  // Must be before express.json()
-  app.all("/api/auth/*splat", toNodeHandler(auth));
-
   // JSON Middleware
   app.use(express.json());
 
-  // Authentication Middleware
-  const verifyUser = async (req, res, next) => {
-    try {
-      const session = await auth.api.getSession({
-        headers: req.headers,
-      });
+  // JWT Public Key
+  const JWKS = createRemoteJWKSet(new URL(process.env.AUTH_JWKS_URL));
 
-      if (!session) {
+  // JWT Authentication Middleware
+  const verifyJWT = async (req, res, next) => {
+    try {
+      const authHeader = req.headers.authorization;
+
+      if (!authHeader || !authHeader.startsWith("Bearer ")) {
         return res.status(401).send({
           success: false,
-          message: "Please login first.",
+          message: "Please provide a valid JWT token.",
         });
       }
 
-      if (session.user.isBlocked) {
+      const token = authHeader.split(" ")[1];
+
+      // Verify JWT Signature and Claims
+      const { payload } = await jwtVerify(token, JWKS, {
+        issuer: process.env.AUTH_ISSUER,
+        audience: process.env.AUTH_AUDIENCE,
+      });
+
+      if (!payload.sub || !ObjectId.isValid(payload.sub)) {
+        return res.status(401).send({
+          success: false,
+          message: "Invalid user token.",
+        });
+      }
+
+      // Get Latest User Information
+      const user = await usersCollection.findOne({
+        _id: new ObjectId(payload.sub),
+      });
+
+      if (!user) {
+        return res.status(401).send({
+          success: false,
+          message: "User not found.",
+        });
+      }
+
+      if (user.isBlocked) {
         return res.status(403).send({
           success: false,
           message: "Your account has been blocked.",
         });
       }
 
-      req.user = session.user;
+      // Attach User Information
+      req.user = {
+        ...user,
+        id: user._id.toString(),
+      };
 
       next();
     } catch (error) {
-      console.error("Authentication Error:", error);
+      console.error("JWT Authentication Error:", error.message);
 
       return res.status(401).send({
         success: false,
-        message: "Authentication failed.",
+        message: "Invalid or expired JWT token.",
       });
     }
   };
+
+  // Authentication Middleware
+  const verifyUser = verifyJWT;
 
   // Vendor Authorization Middleware
   const verifyVendor = (req, res, next) => {
@@ -237,6 +153,20 @@ try {
 
     next();
   };
+
+  // JWT Authentication Test
+  app.get("/api/protected-test", verifyUser, (req, res) => {
+    res.status(200).send({
+      success: true,
+      message: "JWT Authentication Successful!",
+      user: {
+        id: req.user.id,
+        name: req.user.name,
+        email: req.user.email,
+        role: req.user.role,
+      },
+    });
+  });
 
   // Test Route
   app.get("/", (req, res) => {
@@ -540,58 +470,64 @@ try {
   );
 
   // Upload Image to ImgBB
-  app.post("/menu/upload-image", upload.single("image"), async (req, res) => {
-    try {
-      if (!req.file) {
-        return res.status(400).send({
+  app.post(
+    "/menu/upload-image",
+    verifyUser,
+    verifyVendor,
+    upload.single("image"),
+    async (req, res) => {
+      try {
+        if (!req.file) {
+          return res.status(400).send({
+            success: false,
+            message: "Please select an image",
+          });
+        }
+
+        if (!req.file.mimetype.startsWith("image/")) {
+          return res.status(400).send({
+            success: false,
+            message: "Only image files are allowed",
+          });
+        }
+
+        const formData = new FormData();
+
+        const imageBlob = new Blob([req.file.buffer], {
+          type: req.file.mimetype,
+        });
+
+        formData.append("image", imageBlob, req.file.originalname);
+
+        const response = await fetch(
+          `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
+          {
+            method: "POST",
+            body: formData,
+          },
+        );
+
+        const result = await response.json();
+
+        if (!response.ok || !result.success) {
+          throw new Error(result.error?.message || "ImgBB upload failed");
+        }
+
+        res.status(200).send({
+          success: true,
+          message: "Image uploaded successfully!",
+          imageUrl: result.data.display_url,
+        });
+      } catch (error) {
+        console.error("Image Upload Error:", error);
+
+        res.status(500).send({
           success: false,
-          message: "Please select an image",
+          message: "Failed to upload image",
         });
       }
-
-      if (!req.file.mimetype.startsWith("image/")) {
-        return res.status(400).send({
-          success: false,
-          message: "Only image files are allowed",
-        });
-      }
-
-      const formData = new FormData();
-
-      const imageBlob = new Blob([req.file.buffer], {
-        type: req.file.mimetype,
-      });
-
-      formData.append("image", imageBlob, req.file.originalname);
-
-      const response = await fetch(
-        `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
-        {
-          method: "POST",
-          body: formData,
-        },
-      );
-
-      const result = await response.json();
-
-      if (!response.ok || !result.success) {
-        throw new Error(result.error?.message || "ImgBB upload failed");
-      }
-
-      res.status(200).send({
-        success: true,
-        message: "Image uploaded successfully!",
-        imageUrl: result.data.display_url,
-      });
-    } catch (error) {
-      console.error("Image Upload Error:", error);
-
-      res.status(500).send({
-        success: false,
-        message: "Failed to upload image",
-      });
-    }
-  });
+    },
+  );
 
   // Get Vendor's Own Menu Items
   app.get("/menu/my-items", verifyUser, verifyVendor, async (req, res) => {
@@ -639,7 +575,8 @@ try {
     }
   });
 
-  // Approve or Reject Menu Item
+
+  // Approve or Reject Menu Item (works for pending and published items)
   app.patch(
     "/admin/menu/:id/status",
     verifyUser,
@@ -665,15 +602,15 @@ try {
           });
         }
 
-        // Update menu item status
+        // Update only if the status is actually changing
         const result = await menuCollection.updateOne(
           {
             _id: new ObjectId(id),
-            status: "pending",
+            status: { $ne: status },
           },
           {
             $set: {
-              status: status,
+              status,
               updatedAt: new Date(),
             },
           },
@@ -682,7 +619,7 @@ try {
         if (result.matchedCount === 0) {
           return res.status(404).send({
             success: false,
-            message: "Pending menu item not found.",
+            message: `Menu item not found or already ${status}.`,
           });
         }
 
@@ -700,6 +637,49 @@ try {
       }
     },
   );
+
+  // Delete Any Menu Item (Admin)
+  app.delete("/admin/menu/:id", verifyUser, verifyAdmin, async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const result = await menuCollection.deleteOne({
+        _id: new ObjectId(id),
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      // Pending orders of a deleted item cannot be fulfilled
+      await ordersCollection.updateMany(
+        { itemId: new ObjectId(id), status: "pending" },
+        { $set: { status: "cancelled", updatedAt: new Date() } },
+      );
+
+      res.status(200).send({
+        success: true,
+        message: "Menu item deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Admin Delete Menu Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to delete menu item.",
+      });
+    }
+  });
 
   // Get All Approved and Active Menu Items
   app.get("/menu", async (req, res) => {
@@ -1335,6 +1315,258 @@ try {
       }
     },
   );
+
+  // Get All Users for Admin (admins are not listed)
+  app.get("/admin/users", verifyUser, verifyAdmin, async (req, res) => {
+    try {
+      const users = await usersCollection
+        .find(
+          { role: { $in: ["customer", "vendor"] } },
+          {
+            projection: {
+              name: 1,
+              email: 1,
+              image: 1,
+              role: 1,
+              isBlocked: 1,
+              businessName: 1,
+              subscriptionPlan: 1,
+              subscriptionExpiresAt: 1,
+              createdAt: 1,
+            },
+          },
+        )
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).send({
+        success: true,
+        total: users.length,
+        users,
+      });
+    } catch (error) {
+      console.error("Admin Get Users Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch users.",
+      });
+    }
+  });
+
+  // Block or Unblock User
+  app.patch(
+    "/admin/users/:id/block",
+    verifyUser,
+    verifyAdmin,
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { isBlocked } = req.body;
+
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid user ID.",
+          });
+        }
+
+        if (typeof isBlocked !== "boolean") {
+          return res.status(400).send({
+            success: false,
+            message: "isBlocked must be true or false.",
+          });
+        }
+
+        if (id === req.user.id) {
+          return res.status(400).send({
+            success: false,
+            message: "You cannot block your own account.",
+          });
+        }
+
+        // Only customers and vendors can be blocked
+        const result = await usersCollection.updateOne(
+          {
+            _id: new ObjectId(id),
+            role: { $in: ["customer", "vendor"] },
+          },
+          {
+            $set: {
+              isBlocked,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        if (result.matchedCount === 0) {
+          return res.status(404).send({
+            success: false,
+            message: "User not found.",
+          });
+        }
+
+        res.status(200).send({
+          success: true,
+          message: isBlocked
+            ? "User blocked successfully."
+            : "User unblocked successfully.",
+        });
+      } catch (error) {
+        console.error("Block User Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to update user status.",
+        });
+      }
+    },
+  );
+
+  // Admin Dashboard Overview Stats
+  app.get("/admin/stats", verifyUser, verifyAdmin, async (req, res) => {
+    try {
+      const [
+        totalVendors,
+        totalCustomers,
+        totalMenuItems,
+        pendingMenuItems,
+        totalTransactions,
+        recentUsers,
+        pendingItems,
+      ] = await Promise.all([
+        usersCollection.countDocuments({ role: "vendor" }),
+        usersCollection.countDocuments({ role: "customer" }),
+        menuCollection.countDocuments({}),
+        menuCollection.countDocuments({ status: "pending" }),
+        transactionsCollection.countDocuments({}),
+
+        usersCollection
+          .find(
+            { role: { $in: ["customer", "vendor"] } },
+            {
+              projection: {
+                name: 1,
+                email: 1,
+                role: 1,
+                isBlocked: 1,
+                createdAt: 1,
+              },
+            },
+          )
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .toArray(),
+
+        menuCollection
+          .find(
+            { status: "pending" },
+            {
+              projection: {
+                itemName: 1,
+                vendorName: 1,
+                category: 1,
+                price: 1,
+                createdAt: 1,
+              },
+            },
+          )
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .toArray(),
+      ]);
+
+      res.status(200).send({
+        success: true,
+        stats: {
+          totalUsers: totalVendors + totalCustomers,
+          totalVendors,
+          totalCustomers,
+          totalMenuItems,
+          pendingMenuItems,
+          totalTransactions,
+        },
+        recentUsers,
+        pendingItems,
+      });
+    } catch (error) {
+      console.error("Admin Stats Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to load dashboard statistics.",
+      });
+    }
+  });
+
+  // Get All Transactions for Admin (read-only, no edit or delete routes)
+  app.get("/admin/transactions", verifyUser, verifyAdmin, async (req, res) => {
+    try {
+      const transactions = await transactionsCollection
+        .find({})
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      // Collect valid vendor IDs
+      const vendorIds = [
+        ...new Set(
+          transactions
+            .map((transaction) => String(transaction.vendorId))
+            .filter((id) => ObjectId.isValid(id)),
+        ),
+      ];
+
+      // Fetch all vendors in one query
+      const vendors = vendorIds.length
+        ? await usersCollection
+            .find(
+              { _id: { $in: vendorIds.map((id) => new ObjectId(id)) } },
+              {
+                projection: {
+                  name: 1,
+                  email: 1,
+                  image: 1,
+                  businessName: 1,
+                },
+              },
+            )
+            .toArray()
+        : [];
+
+      const vendorMap = new Map(
+        vendors.map((vendor) => [vendor._id.toString(), vendor]),
+      );
+
+      const transactionsWithVendor = transactions.map((transaction) => {
+        const vendor = vendorMap.get(String(transaction.vendorId));
+
+        return {
+          ...transaction,
+          vendor: vendor
+            ? {
+                name: vendor.name,
+                email: vendor.email,
+                image: vendor.image,
+                businessName: vendor.businessName,
+              }
+            : null,
+        };
+      });
+
+      res.status(200).send({
+        success: true,
+        total: transactionsWithVendor.length,
+        transactions: transactionsWithVendor,
+      });
+    } catch (error) {
+      console.error("Admin Get Transactions Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch transactions.",
+      });
+    }
+  });
 
   // Start Server
   app.listen(port, () => {
