@@ -1175,6 +1175,174 @@ try {
     }
   });
 
+  // Active Premium vendor এর ID set (menu card এর badge এর জন্য)
+  const getPremiumVendorIdSet = async () => {
+    const GRACE_MS = 24 * 60 * 60 * 1000;
+
+    const vendors = await usersCollection
+      .find(
+        {
+          role: "vendor",
+          subscriptionPlan: "premium",
+          $or: [
+            { subscriptionExpiresAt: { $exists: false } },
+            { subscriptionExpiresAt: null },
+            { subscriptionExpiresAt: { $gt: new Date(Date.now() - GRACE_MS) } },
+          ],
+        },
+        { projection: { _id: 1 } },
+      )
+      .toArray();
+
+    return new Set(vendors.map((vendor) => vendor._id.toString()));
+  };
+
+  const getFavoriteIdList = async (userId) => {
+    const user = await usersCollection.findOne(
+      { _id: new ObjectId(userId) },
+      { projection: { favorites: 1 } },
+    );
+
+    return (user?.favorites || []).filter((id) => ObjectId.isValid(id));
+  };
+
+  // Favorite item এর ID গুলো (heart এর অবস্থা দেখানোর জন্য)
+  app.get("/favorites/ids", verifyUser, verifyCustomer, async (req, res) => {
+    try {
+      const ids = await getFavoriteIdList(req.user.id);
+
+      res.status(200).send({ success: true, ids });
+    } catch (error) {
+      console.error("Get Favorite IDs Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch favorites.",
+      });
+    }
+  });
+
+  // Favorite item গুলো (শুধু approved ও active)
+  app.get("/favorites", verifyUser, verifyCustomer, async (req, res) => {
+    try {
+      const ids = await getFavoriteIdList(req.user.id);
+
+      const items = ids.length
+        ? await menuCollection
+            .find({
+              _id: { $in: ids.map((id) => new ObjectId(id)) },
+              status: "approved",
+              availability: "active",
+            })
+            .sort({ createdAt: -1, _id: -1 })
+            .toArray()
+        : [];
+
+      const premiumSet = await getPremiumVendorIdSet();
+
+      res.status(200).send({
+        success: true,
+        total: items.length,
+        menuItems: items.map((item) => ({
+          ...item,
+          vendorIsPremium: premiumSet.has(item.vendorId),
+        })),
+      });
+    } catch (error) {
+      console.error("Get Favorites Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch favorites.",
+      });
+    }
+  });
+
+  // Favorite এ যোগ করা
+  app.post(
+    "/favorites/:itemId",
+    verifyUser,
+    verifyCustomer,
+    async (req, res) => {
+      try {
+        const { itemId } = req.params;
+
+        if (!ObjectId.isValid(itemId)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid menu item ID.",
+          });
+        }
+
+        const item = await menuCollection.findOne(
+          {
+            _id: new ObjectId(itemId),
+            status: "approved",
+            availability: "active",
+          },
+          { projection: { _id: 1 } },
+        );
+
+        if (!item) {
+          return res.status(404).send({
+            success: false,
+            message: "Menu item not found.",
+          });
+        }
+
+        await usersCollection.updateOne(
+          { _id: new ObjectId(req.user.id) },
+          { $addToSet: { favorites: itemId } },
+        );
+
+        res.status(200).send({ success: true, message: "Added to favorites." });
+      } catch (error) {
+        console.error("Add Favorite Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to add to favorites.",
+        });
+      }
+    },
+  );
+
+  // Favorite থেকে সরানো
+  app.delete(
+    "/favorites/:itemId",
+    verifyUser,
+    verifyCustomer,
+    async (req, res) => {
+      try {
+        const { itemId } = req.params;
+
+        if (!ObjectId.isValid(itemId)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid menu item ID.",
+          });
+        }
+
+        await usersCollection.updateOne(
+          { _id: new ObjectId(req.user.id) },
+          { $pull: { favorites: itemId } },
+        );
+
+        res.status(200).send({
+          success: true,
+          message: "Removed from favorites.",
+        });
+      } catch (error) {
+        console.error("Remove Favorite Error:", error);
+
+        res.status(500).send({
+          success: false,
+          message: "Failed to remove from favorites.",
+        });
+      }
+    },
+  );
+
   app.post("/orders", verifyUser, verifyCustomer, async (req, res) => {
     try {
       const { itemId, deliveryDate, deliveryAddress, message } = req.body;
