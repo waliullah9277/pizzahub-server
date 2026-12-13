@@ -81,7 +81,12 @@ try {
 
   // Webhook ও Verify API, দুটোই এই function ব্যবহার করবে
   const activatePremium = async (session) => {
-    if (session.status !== "complete" || session.payment_status !== "paid") {
+    if (
+      session.status !== "complete" ||
+      session.payment_status !== "paid" ||
+      session.mode !== "subscription" ||
+      !session.subscription
+    ) {
       return { ok: false };
     }
 
@@ -326,20 +331,6 @@ try {
     next();
   };
 
-  // JWT Authentication Test
-  app.get("/api/protected-test", verifyUser, (req, res) => {
-    res.status(200).send({
-      success: true,
-      message: "JWT Authentication Successful!",
-      user: {
-        id: req.user.id,
-        name: req.user.name,
-        email: req.user.email,
-        role: req.user.role,
-      },
-    });
-  });
-
   // Test Route
   app.get("/", (req, res) => {
     res.send("PizzaHub Server is Running!");
@@ -399,6 +390,7 @@ try {
       if (subscriptionPlan !== "premium") {
         const activeItems = await menuCollection.countDocuments({
           vendorId: req.user.id,
+          status: "approved",
           availability: "active",
         });
 
@@ -612,6 +604,7 @@ try {
         ) {
           const activeItems = await menuCollection.countDocuments({
             vendorId: req.user.id,
+            status: "approved",
             availability: "active",
             _id: { $ne: new ObjectId(id) },
           });
@@ -1533,6 +1526,7 @@ try {
         const activeMenuItems = await menuCollection.countDocuments({
           vendorId,
           status: "approved",
+          availability: "active",
         });
 
         // Get vendor's order statistics
