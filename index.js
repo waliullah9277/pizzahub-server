@@ -18,6 +18,8 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const app = express();
 const port = process.env.PORT || 5000;
 
+
+
 // CORS Middleware
 // Comma separated allowed origins, e.g. "http://localhost:3000,https://pizzahub.vercel.app"
 const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
@@ -25,13 +27,18 @@ const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
   .map((origin) => origin.trim().replace(/\/$/, ""))
   .filter(Boolean);
 
+console.log("Allowed CORS Origins:", allowedOrigins);
+
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow server-to-server calls (no Origin header) and listed origins
+      console.log("Incoming Request Origin:", origin);
+
       if (!origin || allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
+
+      console.error("Blocked CORS Origin:", origin);
       return callback(new Error("Not allowed by CORS"));
     },
     credentials: true,
