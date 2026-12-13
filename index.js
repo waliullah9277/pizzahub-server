@@ -347,7 +347,9 @@ try {
         !category?.trim() ||
         !description?.trim() ||
         !location?.trim() ||
-        !price ||
+        price === undefined ||
+        price === null ||
+        price === "" ||
         !Array.isArray(images) ||
         images.length === 0
       ) {
@@ -384,21 +386,22 @@ try {
         });
       }
 
-      // Check Free Plan limit
+      // Check Free Plan menu item limit
       const subscriptionPlan = req.user.subscriptionPlan || "free";
 
       if (subscriptionPlan !== "premium") {
-        const activeItems = await menuCollection.countDocuments({
+        const totalMenuItems = await menuCollection.countDocuments({
           vendorId: req.user.id,
-          status: "approved",
-          availability: "active",
+          status: { $in: ["pending", "approved"] },
         });
 
-        if (activeItems >= 3) {
+        if (totalMenuItems >= 3) {
           return res.status(403).send({
             success: false,
+            code: "PREMIUM_REQUIRED",
+            upgradeRequired: true,
             message:
-              "Free plan allows only 3 active menu items. Upgrade to Premium.",
+              "You have reached the Free plan limit of 3 menu items. Upgrade to Premium to add more items.",
           });
         }
       }
@@ -421,7 +424,7 @@ try {
 
       const result = await menuCollection.insertOne(newMenuItem);
 
-      res.status(201).send({
+      return res.status(201).send({
         success: true,
         message: "Pizza added successfully! Waiting for admin approval.",
         insertedId: result.insertedId,
@@ -429,7 +432,7 @@ try {
     } catch (error) {
       console.error("Create Menu Error:", error);
 
-      res.status(500).send({
+      return res.status(500).send({
         success: false,
         message: "Failed to add pizza.",
       });
@@ -834,48 +837,130 @@ try {
     },
   );
 
-  // Delete Any Menu Item (Admin)
-  app.delete("/admin/menu/:id", verifyUser, verifyAdmin, async (req, res) => {
-    try {
-      const { id } = req.params;
+  // Approve or Reject Menu Item (Admin)
+  app.patch(
+    "/admin/menu/:id/status",
+    verifyUser,
+    verifyAdmin,
+    async (req, res) => {
+      try {
+        const { id } = req.params;
+        const { status } = req.body;
 
-      if (!ObjectId.isValid(id)) {
-        return res.status(400).send({
+        // 1. Validate MongoDB ObjectId
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid menu item ID.",
+          });
+        }
+
+        // 2. Validate status
+        if (!["approved", "rejected"].includes(status)) {
+          return res.status(400).send({
+            success: false,
+            message: "Status must be approved or rejected.",
+          });
+        }
+
+        const menuItemId = new ObjectId(id);
+
+        // 3. Find menu item
+        const menuItem = await menuCollection.findOne({
+          _id: menuItemId,
+        });
+
+        if (!menuItem) {
+          return res.status(404).send({
+            success: false,
+            message: "Menu item not found.",
+          });
+        }
+
+        // 4. Check vendor's current account and subscription
+        if (status === "approved" && menuItem.availability === "active") {
+          if (!menuItem.vendorId || !ObjectId.isValid(menuItem.vendorId)) {
+            return res.status(400).send({
+              success: false,
+              message: "Invalid vendor information.",
+            });
+          }
+
+          const vendor = await usersCollection.findOne({
+            _id: new ObjectId(menuItem.vendorId),
+            role: "vendor",
+          });
+
+          if (!vendor) {
+            return res.status(404).send({
+              success: false,
+              message: "Vendor account not found.",
+            });
+          }
+
+          // 5. Check whether Premium subscription is active
+          const GRACE_MS = 24 * 60 * 60 * 1000;
+
+          const isPremium =
+            vendor.subscriptionPlan === "premium" &&
+            (!vendor.subscriptionExpiresAt ||
+              new Date(vendor.subscriptionExpiresAt).getTime() + GRACE_MS >
+                Date.now());
+
+          // 6. Enforce Free plan's 3 active menu item limit
+          if (!isPremium) {
+            const activeItems = await menuCollection.countDocuments({
+              vendorId: menuItem.vendorId,
+              status: "approved",
+              availability: "active",
+              _id: { $ne: menuItemId },
+            });
+
+            if (activeItems >= 3) {
+              return res.status(403).send({
+                success: false,
+                message:
+                  "This vendor has reached the Free plan limit of 3 active menu items. The vendor must upgrade to Premium before this item can be approved.",
+              });
+            }
+          }
+        }
+
+        // 7. Update menu item status
+        const result = await menuCollection.updateOne(
+          {
+            _id: menuItemId,
+            status: { $ne: status },
+          },
+          {
+            $set: {
+              status,
+              updatedAt: new Date(),
+            },
+          },
+        );
+
+        if (result.matchedCount === 0) {
+          return res.status(409).send({
+            success: false,
+            message: `Menu item is already ${status}.`,
+          });
+        }
+
+        return res.status(200).send({
+          success: true,
+          message: `Menu item ${status} successfully.`,
+        });
+      } catch (error) {
+        console.error("Update Menu Status Error:", error);
+
+        return res.status(500).send({
           success: false,
-          message: "Invalid menu item ID.",
+          message: "Failed to update menu item status.",
         });
       }
-
-      const result = await menuCollection.deleteOne({
-        _id: new ObjectId(id),
-      });
-
-      if (result.deletedCount === 0) {
-        return res.status(404).send({
-          success: false,
-          message: "Menu item not found.",
-        });
-      }
-
-      // Pending orders of a deleted item cannot be fulfilled
-      await ordersCollection.updateMany(
-        { itemId: new ObjectId(id), status: "pending" },
-        { $set: { status: "cancelled", updatedAt: new Date() } },
-      );
-
-      res.status(200).send({
-        success: true,
-        message: "Menu item deleted successfully.",
-      });
-    } catch (error) {
-      console.error("Admin Delete Menu Error:", error);
-
-      res.status(500).send({
-        success: false,
-        message: "Failed to delete menu item.",
-      });
-    }
-  });
+    },
+  );
 
   // Query: search, category, location, sort, limit, featured
   // Example: /menu?search=pepperoni&category=Meat%20Lovers&sort=price_asc
