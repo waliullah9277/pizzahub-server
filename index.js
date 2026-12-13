@@ -2102,10 +2102,14 @@ try {
     next(error);
   });
 
-  // Start Server
-  app.listen(port, () => {
-    console.log(`PizzaHub Server running on port ${port}`);
-  });
+  // Start Server (Vercel e nijer server chalay, tai listen lagbe na)
+  if (!process.env.VERCEL) {
+    app.listen(port, () => {
+      console.log(`PizzaHub Server running on port ${port}`);
+    });
+  }
 } catch (error) {
   console.error("Server Connection Error:", error);
 }
+
+export default app;
